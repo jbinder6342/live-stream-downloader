@@ -270,8 +270,12 @@ Use the box below to update the URL`, {
       progress.max = stat.total;
     }
     //
-    if (self.aFile) {
+    if (self.aFile?.stat) {
       document.title += ' Job [' + self.aFile.stat.index + '/' + self.aFile.stat.total + ']';
+    }
+    else if (self.queueStat) {
+      document.title += ' Queue [' + self.queueStat.index + '/' + self.queueStat.total + ']' +
+        (file.name ? ' ' + file.name : '');
     }
   }, 750);
 
@@ -287,7 +291,8 @@ Use the box below to update the URL`, {
     await myGet.fetch(segments);
     clearInterval(timer);
 
-    document.title = 'Done. Media is ready!';
+    document.title = 'Done. Media is ready!' +
+      (self.queueStat ? ' Queue [' + self.queueStat.index + '/' + self.queueStat.total + ']' : '');
     if ('download' in file) { // Firefox
       file.download(file.name);
     }
@@ -324,6 +329,28 @@ Use the box below to update the URL`, {
 
 /* queued entries wait on an unlimited promise until the user presses Start */
 const queue = new Map(); // label -> {controller, resolve, promise, file, button}
+
+/* prevent accidental closing while jobs are queued (#199); a running download
+   is already guarded by the beforeunload handler registered per run */
+const stopQueueClose = e => {
+  e.preventDefault();
+  e.returnValue = 'Queued downloads...';
+};
+
+/* the batch button enables with two or more queued jobs, and the window is
+   guarded against closing while any job is queued (#199) */
+const syncStartQueue = () => {
+  const b = document.getElementById('start-queue');
+  if (b) {
+    b.disabled = queue.size < 2;
+  }
+  if (queue.size) {
+    addEventListener('beforeunload', stopQueueClose);
+  }
+  else {
+    removeEventListener('beforeunload', stopQueueClose);
+  }
+};
 
 /* queued entries start via the Download button and cancel via the Queue button */
 const setQueued = (div, queued) => {
@@ -368,6 +395,7 @@ const setQueued = (div, queued) => {
           self.removeOPFSFile?.(record.file);
         }
         queue.clear();
+        syncStartQueue();
         self.notify('Queue canceled');
       }
     }
@@ -477,6 +505,9 @@ Update the file name and retry?`, {
 
 const run = async (div, picked, button) => {
   const label = button.value; // preserve for restoring (it may be localized)
+  // set by the Start Queue Download batch (tools.js); empty for manual runs
+  const queueLabel = self.queueStat ?
+    ' Queue [' + self.queueStat.index + '/' + self.queueStat.total + ']' : '';
   document.body.dataset.mode = 'prepare';
 
   // used by the catch below to remove a picked-but-unused file (OPFS only)
@@ -485,8 +516,14 @@ const run = async (div, picked, button) => {
   try {
     div.dataset.active = true;
 
-    const opts = helper.options(div);
     file = picked || self.aFile;
+    // a manual single pick always suggests the plain name: clear any numbering
+    // a batch left on this entry (picked/aFile paths keep theirs; opts is
+    // unused then)
+    if (!file) {
+      delete div.meta.index;
+    }
+    const opts = helper.options(div);
     // ask user for picking
     if (!file) {
       // example for failing download
@@ -503,11 +540,11 @@ const run = async (div, picked, button) => {
 
     if (div.entry instanceof File) {
       await new Promise((resolve, reject) => {
-        document.title = 'Parsing M3U8 manifest ...';
+        document.title = 'Parsing M3U8 manifest ...' + queueLabel;
         document.body.dataset.mode = 'parse';
         const reader = new FileReader();
         reader.onload = () => parse(reader.result, file, undefined, undefined, (segments, file, codec) => {
-          document.title = 'Downloading ' + segments[0].base;
+          document.title = 'Downloading ' + segments[0].base + queueLabel;
           return download(segments, file, codec);
         }).then(resolve, reject);
         reader.readAsText(div.entry, 'utf-8');
@@ -515,16 +552,16 @@ const run = async (div, picked, button) => {
     }
     else {
       if (helper.downloadable(div)) {
-        document.title = 'Downloading ' + div.entry.url;
+        document.title = 'Downloading ' + div.entry.url + queueLabel;
         await download([{
           uri: div.entry.url
         }], file);
       }
       else {
-        document.title = 'Parsing M3U8 manifest ...';
+        document.title = 'Parsing M3U8 manifest ...' + queueLabel;
         document.body.dataset.mode = 'parse';
         await parse(div.entry.url, file, undefined, undefined, (segments, file, codec) => {
-          document.title = 'Downloading ' + segments[0].base;
+          document.title = 'Downloading ' + segments[0].base + queueLabel;
           return download(segments, file, codec);
         });
       }
@@ -549,13 +586,22 @@ const run = async (div, picked, button) => {
     }
   }
 
-  // run post
+  // run post; callbacks are awaited and isolated so that a throwing or
+  // rejecting callback neither escapes as an unhandled rejection nor stops
+  // the remaining callbacks (Download Selected's next() is one of them) (#199).
+  // Awaiting next() only awaits its dispatch of the next job (a click), never
+  // that job's download, so the batch chain cannot deadlock or nest deeply.
   for (const callback of events.after) {
-    /* success, done */
-    callback(
-      document.body.dataset.mode === 'done',
-      'aFile' in self ? self.aFile.stat.index === self.aFile.stat.total : true
-    );
+    try {
+      /* success, done */
+      await callback(
+        document.body.dataset.mode === 'done',
+        self.aFile?.stat ? self.aFile.stat.index === self.aFile.stat.total : true
+      );
+    }
+    catch (e) {
+      console.warn(e);
+    }
   }
 
   button.value = label;
@@ -570,12 +616,58 @@ document.getElementById('hrefs').onsubmit = async e => {
   // dispatch on the stable action (button.value may be localized)
   const action = button.dataset.action;
 
+  /* a running batch (Download Selected / Start Queue Download, tools.js) owns
+     the submit buttons: manual queue/start/download presses would interleave
+     a second driver into it. Download Selected's own clicks carry a one-shot
+     token (self.nextDownloadButton, consumed here during the synchronous
+     click dispatch) so they are not blocked by that flag; cancel always
+     stays available so a queued job can still be dropped mid-batch */
+  const isBatchClick = button === self.nextDownloadButton;
+  if (isBatchClick) {
+    delete self.nextDownloadButton;
+  }
+  if (((action === 'start' || action === 'queue') &&
+    (self.queueRunning || self.downloadAllRunning)) ||
+    (action === 'download' &&
+      (self.queueRunning || (self.downloadAllRunning && !isBatchClick)))) {
+    self.notify('Please wait for the current batch to finish.');
+    return;
+  }
+
   // queue: pick the location now; the download continues once Start is pressed
   if (action === 'queue') {
     document.body.dataset.mode = 'prepare';
     // used by the catch below to remove a picked-but-unqueued file (OPFS only)
     let file = null;
     try {
+      // suggest the first name that is free among the pending queue picks.
+      // Numbering starts at 1 when Strict Batch Numbering is on, or when the
+      // name is duplicated anywhere in the job list (later picks are not
+      // known yet, so the list is the group; the first queued duplicate then
+      // suggests - 1, the next pending one - 2, ...). A name used only once
+      // in the list keeps its plain form when free. The suggestion stays
+      // editable in the save dialog, so picking the same name in a different
+      // folder remains possible. OPFS-staged handles (Firefox polyfill)
+      // carry a random '<rand> - ' name prefix that is not part of the
+      // downloaded name, so strip it when comparing.
+      const effectiveName = f => {
+        if (!f?.name) {
+          return '';
+        }
+        return f.opfsStaged && f.name.includes(' - ') ?
+          f.name.slice(f.name.indexOf(' - ') + 3) : f.name;
+      };
+      const taken = new Set([...queue.values()].map(r => effectiveName(r.file)).filter(Boolean));
+      const base = helper.baseName(div);
+      let inList = 0;
+      for (const entry of document.querySelectorAll('#hrefs .entry')) {
+        if (helper.baseName(entry) === base) {
+          inList += 1;
+        }
+      }
+      const numbered = document.getElementById('strict-batch-numbering')?.checked || inList > 1;
+      helper.freeName(div, taken, numbered);
+
       file = await pickSaveFile(helper.options(div));
 
       const record = {
@@ -593,13 +685,15 @@ document.getElementById('hrefs').onsubmit = async e => {
       record.promise.then(() => {
         if (queue.delete(div)) {
           setQueued(div, false);
+          syncStartQueue();
           run(div, record.file, record.button);
         }
       }, () => {});
 
       queue.set(div, record);
       setQueued(div, true);
-      self.notify('Press Start to begin. Press Esc twice to cancel all queued jobs.', 5000);
+      syncStartQueue();
+      self.notify('Press Start to begin, or Start Queue Download for all queued jobs. Press Esc twice to cancel all queued jobs.', 5000);
       document.body.dataset.mode = 'ready';
     }
     catch (e) {
@@ -634,6 +728,7 @@ document.getElementById('hrefs').onsubmit = async e => {
       record.controller.abort(Error('QUEUE_ABORT')); // rejects the unlimited promise
       queue.delete(div);
       setQueued(div, false);
+      syncStartQueue();
       // the download never started; remove the leftover pick (OPFS only)
       self.removeOPFSFile?.(record.file);
     }

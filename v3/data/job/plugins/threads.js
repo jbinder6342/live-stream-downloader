@@ -1,4 +1,4 @@
-/**
+**
     MyGet - A multi-thread downloading library
     Copyright (C) 2014-2022 [Chandler Stimson]
 
@@ -25,7 +25,7 @@ chrome.storage.local.get({
   document.getElementById('threads').value = prefs.threads;
 
   document.getElementById('threads').onchange = e => {
-    const threads = Math.max(1, Math.min(5, e.target.valueAsNumber));
+    const threads = Math.max(1, Math.min(6, e.target.valueAsNumber));
     if (isNaN(threads) === false) {
       chrome.storage.local.set({
         threads

@@ -218,7 +218,8 @@ ${timingObjects.map(([id, a]) => {
 
   Object.assign(myGet.options, await chrome.storage.local.get({
     'threads': MyGet.OPTIONS.threads,
-    'thread-timeout': MyGet.OPTIONS['thread-timeout']
+    'thread-timeout': MyGet.OPTIONS['thread-timeout'],
+    'error-tolerance': MyGet.OPTIONS['error-tolerance']
   }));
 
   // instead of breaking, let the user retry
@@ -244,7 +245,7 @@ Use the box below to update the URL`, {
 
   console.info('MyGet Instance', myGet);
 
-  const timer = setInterval(() => {
+  const updateProgress = () => {
     // downloading a single segment file
     if (stat.total === 1) {
       if (myGet.sizes.has(0)) {
@@ -277,7 +278,9 @@ Use the box below to update the URL`, {
       document.title += ' Queue [' + self.queueStat.index + '/' + self.queueStat.total + ']' +
         (file.name ? ' ' + file.name : '');
     }
-  }, 750);
+  };
+
+  const timer = setInterval(updateProgress, 750);
 
   try {
     // make the staged (OPFS; Firefox) file persistent so this long download cannot
@@ -289,7 +292,44 @@ Use the box below to update the URL`, {
 
     // download
     await myGet.fetch(segments);
+
+    // render the terminal 100% before the interval stops and the mode flips
+    // to 'done' (which hides #progress); fetch() resolved, so the counters can
+    // be forced to their final values. Without this the 750 ms sampler leaves
+    // the bar below 100% when the next queued job starts (#199).
+    if (stat.total === 1) {
+      if (myGet.sizes.has(0)) {
+        stat.fetched = myGet.sizes.get(0);
+      }
+      else if (stat.fetched) {
+        // size was unknown until completion; the fetched total is the size
+        myGet.sizes.set(0, stat.fetched);
+      }
+    }
+    else {
+      // stat.current tracks the highest segment index seen, max total - 1
+      stat.current = stat.total;
+    }
+    updateProgress();
+    if (self.queueStat) {
+      // count this job as completed while #progress is still visible
+      document.getElementById('global-progress').value = self.queueStat.index;
+    }
     clearInterval(timer);
+
+    // let the browser paint the full bar for one frame before switching modes;
+    // the timeout keeps a hidden/occluded window (rAF paused) from stalling the queue
+    await new Promise(resolve => {
+      let settled = false;
+      const finish = () => {
+        if (settled === false) {
+          settled = true;
+          resolve();
+        }
+      };
+      requestAnimationFrame(() => requestAnimationFrame(finish));
+      setTimeout(finish, 100);
+    });
 
     document.title = 'Done. Media is ready!' +
       (self.queueStat ? ' Queue [' + self.queueStat.index + '/' + self.queueStat.total + ']' : '');

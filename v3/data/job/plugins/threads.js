@@ -1,4 +1,4 @@
-**
+/**
     MyGet - A multi-thread downloading library
     Copyright (C) 2014-2022 [Chandler Stimson]
 

@@ -163,6 +163,7 @@ class MGet {
   }
   /* returns total number of permitted new network connections */
   number() {
+    console.info('Permitted threads:',this.options['threads'] - this.actives);
     return Math.max(0, this.options['threads'] - this.actives);
   }
   /* offset from segment */
